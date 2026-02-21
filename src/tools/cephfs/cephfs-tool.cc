@@ -45,6 +45,7 @@ using std::vector;
 using std::chrono::steady_clock;
 using std::chrono::duration_cast;
 using std::chrono::milliseconds;
+using std::chrono::microseconds;
 namespace po = boost::program_options;
 
 // --- Helper: Parse sizes like "4MB", "1G" ---
@@ -129,9 +130,10 @@ struct BenchConfig {
 
 struct ThreadStats {
   uint64_t bytes_transferred = 0;
-  uint64_t ops = 0;    // read/write calls
-  uint64_t files = 0;  // files successfully opened/closed
+  uint64_t ops = 0;    // read/write/rename calls
+  uint64_t files = 0;  // files successfully operated on
   int errors = 0;
+  std::vector<double> latencies_us; // per-file operation latency in microseconds
 };
 
 // --- Setup Helper (Updated to use stream for output) ---
@@ -237,6 +239,8 @@ void bench_write_worker(int thread_id,
 
     string fname = config.subdir + "/" + config.prefix + std::to_string(thread_id) + "_" + std::to_string(i);
 
+    auto file_start = steady_clock::now();
+
     // O_CREAT ensures we measure creation overhead
     int fd = ceph_open(cmount, fname.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd < 0) {
@@ -287,6 +291,9 @@ void bench_write_worker(int thread_id,
         stop_signal = true;
         break;
       }
+      auto file_end = steady_clock::now();
+      stats.latencies_us.push_back(
+          static_cast<double>(duration_cast<microseconds>(file_end - file_start).count()));
       stats.files++;
     } else {
       // Attempt close on error, ignore result
@@ -332,6 +339,8 @@ void bench_read_worker(int thread_id,
 
     string fname = config.subdir + "/" + config.prefix + std::to_string(thread_id) + "_" + std::to_string(i);
 
+    auto file_start = steady_clock::now();
+
     int fd = ceph_open(cmount, fname.c_str(), O_RDONLY, 0);
     if (fd < 0) {
       ss << "Thread " << thread_id << " open failed " << fname << ": " << strerror(-fd) << std::endl;
@@ -341,6 +350,7 @@ void bench_read_worker(int thread_id,
     }
 
     uint64_t total_read = 0;
+    bool read_error = false;
     while (total_read < config.file_size) {
       if (stop_signal) {
         break;
@@ -351,6 +361,7 @@ void bench_read_worker(int thread_id,
         ss << "Thread " << thread_id << " read error: " << strerror(-rc) << std::endl;
         stats.errors++;
         stop_signal = true;
+        read_error = true;
         break;
       }
       if (rc == 0) {
@@ -362,13 +373,76 @@ void bench_read_worker(int thread_id,
       stats.ops++;
     }
 
+    if (read_error) {
+      ceph_close(cmount, fd);
+      break;
+    }
+
     if (int rc = ceph_close(cmount, fd); rc < 0) {
       ss << "Thread " << thread_id << " close error " << fname << ": " << strerror(-rc) << std::endl;
       stats.errors++;
       stop_signal = true;
       break;
     }
+
+    auto file_end = steady_clock::now();
+    stats.latencies_us.push_back(
+        static_cast<double>(duration_cast<microseconds>(file_end - file_start).count()));
     stats.files++;
+  }
+
+  if (config.per_thread_mount) {
+    if (int rc = ceph_unmount(cmount); rc < 0) {
+      ss << "Thread " << thread_id << " unmount failed: " << strerror(-rc) << std::endl;
+    }
+    ceph_shutdown(cmount);
+  }
+}
+
+// Worker function for Rename phase
+void bench_rename_worker(int thread_id,
+                         int files_to_rename,
+                         BenchConfig config,
+                         struct ceph_mount_info *shared_cmount,
+                         ThreadStats &stats,
+                         std::atomic<bool>& stop_signal,
+                         std::stringstream& ss) {
+
+  struct ceph_mount_info *cmount = shared_cmount;
+
+  if (config.per_thread_mount) {
+    if (int rc = setup_mount(&cmount, config, ss); rc < 0) {
+      ss << "Thread " << thread_id << " rename mount failed: " << strerror(-rc) << std::endl;
+      stats.errors++;
+      stop_signal = true;
+      return;
+    }
+  }
+
+  for (int i = 0; i < files_to_rename; ++i) {
+    if (stop_signal) {
+      break;
+    }
+
+    string src = config.subdir + "/" + config.prefix + std::to_string(thread_id) + "_" + std::to_string(i);
+    string dst = src + "_renamed";
+
+    auto op_start = steady_clock::now();
+    int rc = ceph_rename(cmount, src.c_str(), dst.c_str());
+    auto op_end = steady_clock::now();
+
+    if (rc < 0) {
+      ss << "Thread " << thread_id << " rename failed " << src << " -> " << dst
+         << ": " << strerror(-rc) << std::endl;
+      stats.errors++;
+      stop_signal = true;
+      break;
+    }
+
+    stats.ops++;
+    stats.files++;
+    stats.latencies_us.push_back(
+        static_cast<double>(duration_cast<microseconds>(op_end - op_start).count()));
   }
 
   if (config.per_thread_mount) {
@@ -403,11 +477,20 @@ void bench_cleanup_worker(int thread_id,
 
     string fname = config.subdir + "/" + config.prefix + std::to_string(thread_id) + "_" + std::to_string(i);
 
+    // Try unlinking the original file
     if (int rc = ceph_unlink(cmount, fname.c_str()); rc < 0) {
       // Ignore ENOENT (file already gone), but report others
       if (rc != -ENOENT) {
         ss << "Thread " << thread_id << " unlink error " << fname << ": " << strerror(-rc) << std::endl;
         // don't stop cleanup
+      }
+    }
+
+    // Also try unlinking the renamed version (from rename phase)
+    string renamed = fname + "_renamed";
+    if (int rc = ceph_unlink(cmount, renamed.c_str()); rc < 0) {
+      if (rc != -ENOENT) {
+        ss << "Thread " << thread_id << " unlink error " << renamed << ": " << strerror(-rc) << std::endl;
       }
     }
   }
@@ -436,6 +519,33 @@ void print_statistics(const string& type, const vector<double>& rates, const str
   cout << "  Std Dev: " << stdev << " " << unit << std::endl;
   cout << "  Min:     " << min_val << " " << unit << std::endl;
   cout << "  Max:     " << max_val << " " << unit << std::endl;
+}
+
+void print_latency_statistics(const string& type, std::vector<double>& latencies_us) {
+  if (latencies_us.empty()) {
+    return;
+  }
+
+  std::sort(latencies_us.begin(), latencies_us.end());
+
+  size_t n = latencies_us.size();
+  double sum = std::accumulate(latencies_us.begin(), latencies_us.end(), 0.0);
+  double mean_ms = sum / n / 1000.0;
+  double min_ms = latencies_us.front() / 1000.0;
+  double max_ms = latencies_us.back() / 1000.0;
+
+  auto percentile = [&](double p) -> double {
+    size_t idx = static_cast<size_t>(p / 100.0 * (n - 1));
+    return latencies_us[idx] / 1000.0;
+  };
+
+  cout << "\n" << type << " Latency (" << n << " operations):" << std::endl;
+  cout << "  Mean: " << mean_ms << " ms" << std::endl;
+  cout << "  Min:  " << min_ms << " ms" << std::endl;
+  cout << "  P50:  " << percentile(50) << " ms" << std::endl;
+  cout << "  P95:  " << percentile(95) << " ms" << std::endl;
+  cout << "  P99:  " << percentile(99) << " ms" << std::endl;
+  cout << "  Max:  " << max_ms << " ms" << std::endl;
 }
 
 // Helper to check for errors and print them
@@ -500,6 +610,12 @@ int do_bench(BenchConfig& config) {
   std::vector<double> write_fps;
   std::vector<double> read_mbps;
   std::vector<double> read_fps;
+  std::vector<double> rename_fps;
+
+  // Accumulated per-file latencies across all iterations (in microseconds)
+  std::vector<double> all_write_latencies;
+  std::vector<double> all_read_latencies;
+  std::vector<double> all_rename_latencies;
 
   std::atomic<bool> stop_signal{false};
 
@@ -548,11 +664,24 @@ int do_bench(BenchConfig& config) {
     write_mbps.push_back(w_rate);
     write_fps.push_back(w_fps);
 
+    // Collect per-file write latencies from this iteration
+    std::vector<double> iter_write_lats;
+    for (auto& s : write_stats) {
+      iter_write_lats.insert(iter_write_lats.end(),
+                             s.latencies_us.begin(), s.latencies_us.end());
+    }
+    all_write_latencies.insert(all_write_latencies.end(),
+                               iter_write_lats.begin(), iter_write_lats.end());
+    double w_avg_lat_ms = iter_write_lats.empty() ? 0.0 :
+        std::accumulate(iter_write_lats.begin(), iter_write_lats.end(), 0.0)
+        / iter_write_lats.size() / 1000.0;
+
     cout << "  Write: ";
     if (config.file_size > 0) {
       cout << w_rate << " MB/s, ";
     }
-    cout << w_fps << " files/s (" << elapsed_sec << "s)" << std::endl;
+    cout << w_fps << " files/s, avg latency: " << w_avg_lat_ms << " ms"
+         << " (" << elapsed_sec << "s)" << std::endl;
 
     // --- REMOUNT / CACHE CLEAR ---
     if (!config.per_thread_mount) {
@@ -609,11 +738,76 @@ int do_bench(BenchConfig& config) {
     read_mbps.push_back(r_rate);
     read_fps.push_back(r_fps);
 
+    // Collect per-file read latencies from this iteration
+    std::vector<double> iter_read_lats;
+    for (auto& s : read_stats) {
+      iter_read_lats.insert(iter_read_lats.end(),
+                            s.latencies_us.begin(), s.latencies_us.end());
+    }
+    all_read_latencies.insert(all_read_latencies.end(),
+                              iter_read_lats.begin(), iter_read_lats.end());
+    double r_avg_lat_ms = iter_read_lats.empty() ? 0.0 :
+        std::accumulate(iter_read_lats.begin(), iter_read_lats.end(), 0.0)
+        / iter_read_lats.size() / 1000.0;
+
     cout << "  Read:  ";
     if (config.file_size > 0) {
       cout << r_rate << " MB/s, ";
     }
-    cout << r_fps << " files/s (" << elapsed_sec << "s)" << std::endl;
+    cout << r_fps << " files/s, avg latency: " << r_avg_lat_ms << " ms"
+         << " (" << elapsed_sec << "s)" << std::endl;
+
+    // --- RENAME PHASE ---
+    cout << "Starting Rename Phase..." << std::endl;
+    threads.clear();
+    std::vector<ThreadStats> rename_stats(config.num_threads);
+    thread_outputs = std::vector<std::stringstream>(config.num_threads);
+
+    start_time = steady_clock::now();
+
+    for (int i = 0; i < config.num_threads; ++i) {
+      int f_count = files_per_thread + (i < remainder ? 1 : 0);
+      struct ceph_mount_info *worker_mount = config.per_thread_mount ? NULL : shared_cmount;
+      threads.emplace_back(bench_rename_worker, i, f_count, config, worker_mount,
+                           std::ref(rename_stats[i]), std::ref(stop_signal), std::ref(thread_outputs[i]));
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+
+    if (check_and_report_errors(stop_signal, thread_outputs)) {
+      if (int rc = ceph_unmount(shared_cmount); rc < 0) {
+        cerr << "Unmount error: " << strerror(-rc) << endl;
+      }
+      ceph_shutdown(shared_cmount);
+      return 1;
+    }
+
+    end_time = steady_clock::now();
+
+    total_files = 0;
+    for (const auto& s : rename_stats) {
+      total_files += s.files;
+    }
+
+    elapsed_sec = duration_cast<milliseconds>(end_time - start_time).count() / 1000.0;
+    double ren_fps = (double)total_files / elapsed_sec;
+    rename_fps.push_back(ren_fps);
+
+    // Collect per-file rename latencies from this iteration
+    std::vector<double> iter_rename_lats;
+    for (auto& s : rename_stats) {
+      iter_rename_lats.insert(iter_rename_lats.end(),
+                              s.latencies_us.begin(), s.latencies_us.end());
+    }
+    all_rename_latencies.insert(all_rename_latencies.end(),
+                                iter_rename_lats.begin(), iter_rename_lats.end());
+    double ren_avg_lat_ms = iter_rename_lats.empty() ? 0.0 :
+        std::accumulate(iter_rename_lats.begin(), iter_rename_lats.end(), 0.0)
+        / iter_rename_lats.size() / 1000.0;
+
+    cout << "  Rename: " << ren_fps << " renames/s, avg latency: " << ren_avg_lat_ms << " ms"
+         << " (" << elapsed_sec << "s)" << std::endl;
 
     // Cleanup for next iteration
     if (iter < config.iterations) {
@@ -640,13 +834,19 @@ int do_bench(BenchConfig& config) {
 
   cout << std::endl << std::endl << "*** Final Report ***" << std::endl;
 
-  // Statistics Output
+  // Throughput Statistics
   if (config.file_size > 0) {
     print_statistics("Write Throughput", write_mbps, "MB/s");
     print_statistics("Read Throughput", read_mbps, "MB/s");
   }
   print_statistics("File Creates", write_fps, "files/s");
   print_statistics("File Reads (Opens)", read_fps, "files/s");
+  print_statistics("File Renames", rename_fps, "renames/s");
+
+  // Latency Statistics
+  print_latency_statistics("Write", all_write_latencies);
+  print_latency_statistics("Read", all_read_latencies);
+  print_latency_statistics("Rename", all_rename_latencies);
 
   if (config.cleanup) {
     cout << "\nCleaning up..." << std::endl;
@@ -740,7 +940,7 @@ int main(int argc, char **argv) {
   if (vm.count("help")) {
     cout << "Usage: cephfs-bench [general-options] <command> [command-options]\n\n";
     cout << "Commands:\n";
-    cout << "  bench      Run IO benchmark\n\n";
+    cout << "  bench      Run IO benchmark (write, read, rename with latency)\n\n";
     cout << visible << "\n";
     return 0;
   }
